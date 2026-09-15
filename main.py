@@ -50,8 +50,14 @@ DUNE_BASE = "https://api.dune.com/api/v1/uploads"
 # ---------------------- 任务 1: LP 未领手续费 ----------------------
 
 LP_TABLE = os.getenv("DUNE_TABLE", "lp_unclaimed_fees")
-WALLET = os.getenv("WALLET", "0x46cDf0f5e4776421E07673b02eE83a6EAB944fd7")
 POOL = os.getenv("POOL", "0xbec6906a984f4695aca0f15BaFa7de5Eb45b54aB")
+
+# 仓位来源，二选一：
+#   TOKEN_IDS 非空 -> 直接盯这些 tokenId，跟谁持有无关（推荐，NFT 转移不受影响）
+#   TOKEN_IDS 留空 -> 退回按 WALLET 枚举它当前持有的仓位
+TOKEN_IDS = [int(x.strip()) for x in os.getenv(
+    "TOKEN_IDS", "7368018,7411791").split(",") if x.strip()]
+WALLET = os.getenv("WALLET", "0x46cDf0f5e4776421E07673b02eE83a6EAB944fd7")
 
 NFPM_ADDR = "0x46A15B0b27311cedF172AB29E4f4766fbE7F4364"
 MASTERCHEF3_ADDR = "0x556B9306565093C855AEA9AE92A594704c2Cd59e"
@@ -239,7 +245,6 @@ def insert_rows(table_name, rows):
 
 
 def snapshot_lp_fees(w3, now):
-    wallet = Web3.to_checksum_address(WALLET)
     pool_addr = Web3.to_checksum_address(POOL)
     nfpm = w3.eth.contract(address=Web3.to_checksum_address(NFPM_ADDR), abi=NFPM_ABI)
     mc3 = w3.eth.contract(address=Web3.to_checksum_address(MASTERCHEF3_ADDR),
@@ -254,15 +259,20 @@ def snapshot_lp_fees(w3, now):
     sym1, dec1 = token_meta(w3, t1)
     log(f"[LP] 池 {pool_addr}  {sym0}/{sym1}  fee={fee}  block={block:,}")
 
-    ids = []
-    for holder, tag in ((nfpm, "wallet"), (mc3, "masterchef")):
-        try:
-            n = holder.functions.balanceOf(wallet).call()
-            for i in range(n):
-                ids.append(holder.functions.tokenOfOwnerByIndex(wallet, i).call())
-            log(f"[LP] {tag}: {n} 个仓位 NFT")
-        except Exception as e:
-            log(f"[LP] {tag} 枚举失败(可忽略): {e}")
+    if TOKEN_IDS:
+        ids = list(TOKEN_IDS)
+        log(f"[LP] 使用指定仓位: {ids}")
+    else:
+        wallet = Web3.to_checksum_address(WALLET)
+        ids = []
+        for holder, tag in ((nfpm, "wallet"), (mc3, "masterchef")):
+            try:
+                n = holder.functions.balanceOf(wallet).call()
+                for i in range(n):
+                    ids.append(holder.functions.tokenOfOwnerByIndex(wallet, i).call())
+                log(f"[LP] {tag}: {n} 个仓位 NFT")
+            except Exception as e:
+                log(f"[LP] {tag} 枚举失败(可忽略): {e}")
 
     rows = []
     for tid in sorted(set(ids)):
@@ -272,16 +282,18 @@ def snapshot_lp_fees(w3, now):
             log(f"[LP] tokenId {tid} positions() 失败: {e}")
             continue
         if (Web3.to_checksum_address(p[2]), Web3.to_checksum_address(p[3]), p[4]) != (t0, t1, fee):
+            log(f"[LP] tokenId {tid} 不属于目标池，跳过")
             continue
 
         liquidity, owed0, owed1 = p[7], p[10], p[11]
         try:
             owner = Web3.to_checksum_address(nfpm.functions.ownerOf(tid).call())
-        except Exception:
-            owner = wallet
+        except Exception as e:
+            log(f"[LP] tokenId {tid} ownerOf 失败: {e}")
+            continue
         try:
             un0, un1 = nfpm.functions.collect({
-                "tokenId": tid, "recipient": wallet,
+                "tokenId": tid, "recipient": owner,
                 "amount0Max": MAX_UINT128, "amount1Max": MAX_UINT128,
             }).call({"from": owner})
         except Exception as e:
@@ -291,7 +303,7 @@ def snapshot_lp_fees(w3, now):
         rows.append({
             "snapshot_at": now.strftime("%Y-%m-%dT%H:%M:%SZ"),
             "snapshot_date": now.strftime("%Y-%m-%d"),
-            "wallet": wallet.lower(),
+            "wallet": owner.lower(),          # 快照时刻的实际持有者
             "pool": pool_addr.lower(),
             "token_id": str(tid),
             "symbol0": sym0, "symbol1": sym1,
